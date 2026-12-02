@@ -13,9 +13,132 @@ export interface SelectedAudioSegments {
   segmentStartsSec: number[];
 }
 
+export const OFFLINE_AUDIO_MIN_SAMPLE_RATE = 8_000;
+export const OFFLINE_AUDIO_MAX_SAMPLE_RATE = 96_000;
+export const DEFAULT_FALLBACK_SAMPLE_RATE = 44_100;
+
 export interface DecodedTrackPayload extends SelectedAudioSegments {
+  requestedSampleRate: number;
   decodedSampleRate: number;
+  wasSampleRateClamped: boolean;
+  browserResampled: boolean;
   updatedMetadata: HeaderMetadata;
+}
+
+/**
+ * Resolve the optimal OfflineAudioContext sample rate strictly within the W3C
+ * Web Audio guaranteed range [8 kHz, 96 kHz] while preventing fractional
+ * browser-side resampling from smearing forensic spectral artifacts:
+ *
+ * - Valid rates in [8 kHz, 96 kHz] (e.g. 22.05, 32, 44.1, 48, 88.2, 96 kHz) are
+ *   kept 1:1 so decodeAudioData performs zero resampling.
+ * - Ultra-high rates > 96 kHz are reduced by exact power-of-two integer decimation
+ *   (176.4/352.8 kHz -> 88.2 kHz, 192/384 kHz -> 96 kHz) rather than blindly
+ *   clamping 176.4 kHz to 96 kHz (which would force fractional 147:80 SRC).
+ * - Sub-8 kHz positive rates scale up by exact power-of-two doubling into range.
+ * - Missing, zero, negative, or non-finite values fall back safely to 44.1 kHz.
+ */
+export function resolveDecodeSampleRate(nativeSampleRate: number): number {
+  if (!Number.isFinite(nativeSampleRate) || nativeSampleRate <= 0) {
+    return DEFAULT_FALLBACK_SAMPLE_RATE;
+  }
+
+  const rounded = Math.round(nativeSampleRate);
+  if (
+    rounded >= OFFLINE_AUDIO_MIN_SAMPLE_RATE &&
+    rounded <= OFFLINE_AUDIO_MAX_SAMPLE_RATE
+  ) {
+    return rounded;
+  }
+
+  if (rounded > OFFLINE_AUDIO_MAX_SAMPLE_RATE) {
+    // Prefer exact power-of-two integer decimation (preserves clock family & harmonic bin grid)
+    let reduced = rounded;
+    while (reduced > OFFLINE_AUDIO_MAX_SAMPLE_RATE && reduced % 2 === 0) {
+      reduced /= 2;
+    }
+    if (
+      reduced >= OFFLINE_AUDIO_MIN_SAMPLE_RATE &&
+      reduced <= OFFLINE_AUDIO_MAX_SAMPLE_RATE
+    ) {
+      return reduced;
+    }
+    if (rounded % 44_100 === 0) return 88_200;
+    if (rounded % 48_000 === 0) return 96_000;
+    return OFFLINE_AUDIO_MAX_SAMPLE_RATE;
+  }
+
+  // Sub-8 kHz positive rate: prefer exact power-of-two integer upsampling to spec floor
+  let upscaled = rounded;
+  while (upscaled < OFFLINE_AUDIO_MIN_SAMPLE_RATE) {
+    upscaled *= 2;
+  }
+  return Math.min(OFFLINE_AUDIO_MAX_SAMPLE_RATE, Math.max(OFFLINE_AUDIO_MIN_SAMPLE_RATE, upscaled));
+}
+
+/**
+ * Build an ordered, deduplicated list of W3C-safe OfflineAudioContext sample rates.
+ * Starts with the exact/integer-clamped target rate and steps through clock-family-aligned
+ * integer divisors/multiples if a constrained browser rejects high or low rates.
+ */
+export function buildOfflineSampleRateCandidates(nativeSampleRate: number): number[] {
+  const primary = resolveDecodeSampleRate(nativeSampleRate);
+  const candidates: number[] = [];
+  const pushUnique = (rate: number) => {
+    const r = Math.round(rate);
+    if (
+      r >= OFFLINE_AUDIO_MIN_SAMPLE_RATE &&
+      r <= OFFLINE_AUDIO_MAX_SAMPLE_RATE &&
+      !candidates.includes(r)
+    ) {
+      candidates.push(r);
+    }
+  };
+
+  pushUnique(primary);
+
+  const is44kFamily = primary % 11_025 === 0;
+  const is48kFamily = primary % 8_000 === 0 || primary % 12_000 === 0;
+
+  if (primary > 48_000) {
+    // Integer-half fallback for platforms capping OfflineAudioContext at 48 kHz
+    if (primary % 2 === 0 && primary / 2 >= OFFLINE_AUDIO_MIN_SAMPLE_RATE) {
+      pushUnique(primary / 2);
+    }
+    if (is44kFamily) {
+      pushUnique(44_100);
+      pushUnique(48_000);
+    } else {
+      pushUnique(48_000);
+      pushUnique(44_100);
+    }
+  } else if (primary < 44_100) {
+    // Integer-multiple fallbacks for platforms rejecting low OfflineAudioContext rates
+    let doubled = primary * 2;
+    while (doubled <= 48_000) {
+      pushUnique(doubled);
+      doubled *= 2;
+    }
+    if (is44kFamily) {
+      pushUnique(44_100);
+      pushUnique(48_000);
+    } else if (is48kFamily) {
+      pushUnique(48_000);
+      pushUnique(44_100);
+    } else {
+      pushUnique(44_100);
+      pushUnique(48_000);
+    }
+  } else if (primary === 44_100) {
+    pushUnique(48_000);
+  } else if (primary === 48_000) {
+    pushUnique(44_100);
+  } else {
+    pushUnique(44_100);
+    pushUnique(48_000);
+  }
+
+  return candidates;
 }
 
 /**
@@ -55,9 +178,9 @@ export function selectAdaptiveTransientSegments(
 
   // Exclude outer 5% fades on tracks > 30 s
   const trimStart = Math.floor(totalSamples * 0.05);
-  const trimEnd = Math.max(
-    trimStart + segSamples,
-    Math.floor(totalSamples * 0.95),
+  const trimEnd = Math.min(
+    totalSamples,
+    Math.max(trimStart + segSamples, Math.floor(totalSamples * 0.95)),
   );
 
   interface CandidateBlock {
@@ -168,22 +291,130 @@ export function selectAdaptiveTransientSegments(
   };
 }
 
+class DecodeTimeoutError extends Error {
+  constructor(label: string, ms: number) {
+    super(`${label} timed out after ${Math.round(ms / 1000)} seconds.`);
+    this.name = 'DecodeTimeoutError';
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)} seconds.`));
+    const timer = globalThis.setTimeout(() => {
+      reject(new DecodeTimeoutError(label, ms));
     }, ms);
     promise.then(
       (val) => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         resolve(val);
       },
       (err) => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         reject(err);
       },
     );
   });
+}
+
+/**
+ * Supports both modern Promise-returning and legacy Safari/WebKit callback-based decodeAudioData.
+ */
+function decodeBufferWithContext(
+  ctx: Pick<BaseAudioContext, 'decodeAudioData'>,
+  buffer: ArrayBuffer,
+): Promise<AudioBuffer> {
+  return new Promise<AudioBuffer>((resolve, reject) => {
+    let settled = false;
+    const onSuccess = (decoded: AudioBuffer) => {
+      if (!settled) {
+        settled = true;
+        resolve(decoded);
+      }
+    };
+    const onError = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(String(err ?? 'Browser audio decoder rejected this file.')),
+        );
+      }
+    };
+
+    try {
+      const maybePromise = ctx.decodeAudioData(buffer, onSuccess, onError);
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(onSuccess, onError);
+      }
+    } catch (err) {
+      onError(err);
+    }
+  });
+}
+
+interface GlobalAudioConstructors {
+  OfflineAudioContext?: typeof OfflineAudioContext;
+  webkitOfflineAudioContext?: typeof OfflineAudioContext;
+  AudioContext?: typeof AudioContext;
+  webkitAudioContext?: typeof AudioContext;
+}
+
+function getOfflineAudioContextCtor(): typeof OfflineAudioContext | null {
+  const g = globalThis as unknown as GlobalAudioConstructors;
+  return g.OfflineAudioContext ?? g.webkitOfflineAudioContext ?? null;
+}
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  const g = globalThis as unknown as GlobalAudioConstructors;
+  return g.AudioContext ?? g.webkitAudioContext ?? null;
+}
+
+/**
+ * Instantiate OfflineAudioContext using the highest-fidelity supported candidate rate
+ * before touching rawBuffer, preventing unnecessary ArrayBuffer detachment or OS resampling.
+ */
+function createOfflineContextForCandidates(
+  candidates: number[],
+): { context: OfflineAudioContext; sampleRate: number } | null {
+  const OfflineCtx = getOfflineAudioContextCtor();
+  if (!OfflineCtx) return null;
+
+  for (const rate of candidates) {
+    try {
+      const context = new OfflineCtx(1, 1, rate);
+      return { context, sampleRate: rate };
+    } catch {
+      // Try next integer-aligned fallback rate supported by this browser
+    }
+  }
+  return null;
+}
+
+/**
+ * Instantiate AudioContext fallback while explicitly requesting the clamped target sample rate
+ * so the browser does not silently resample to OS default hardware rate (commonly 48 kHz).
+ */
+function createFallbackAudioContext(
+  candidates: number[],
+): { context: AudioContext; sampleRate: number } {
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx) {
+    throw new Error('Web Audio API is unavailable in this browser.');
+  }
+
+  for (const rate of candidates) {
+    try {
+      const context = new AudioCtx({ sampleRate: rate });
+      return { context, sampleRate: context.sampleRate || rate };
+    } catch {
+      // Try next candidate rate
+    }
+  }
+
+  // Last-resort bare AudioContext (legacy browsers rejecting AudioContextOptions)
+  const context = new AudioCtx();
+  return { context, sampleRate: context.sampleRate || DEFAULT_FALLBACK_SAMPLE_RATE };
 }
 
 /**
@@ -201,33 +432,49 @@ export async function decodeAudioAndSelectSegments(
     'Reading file buffer',
   );
 
-  // Clamp requested context sample rate to safe browser bounds (8–96 kHz)
-  const targetSr = Math.max(8000, Math.min(96000, metadata.sampleRate || 44100));
+  const hasValidHeaderSr =
+    Number.isFinite(metadata.sampleRate) && metadata.sampleRate > 0;
+  const nativeHeaderSr = hasValidHeaderSr ? Math.round(metadata.sampleRate) : 0;
+  const candidates = buildOfflineSampleRateCandidates(nativeHeaderSr);
 
   let audioBuffer: AudioBuffer | null = null;
-  try {
-    const offline = new OfflineAudioContext(1, 1, targetSr);
-    // Transfer rawBuffer directly without cloning to avoid doubling peak RAM
-    audioBuffer = await withTimeout(
-      offline.decodeAudioData(rawBuffer),
-      timeoutMs,
-      'Audio decoding',
-    );
-  } catch {
-    // Only re-read from File inside the rare fallback path if OfflineAudioContext rejected/detached rawBuffer
-    const fallbackBuffer = await withTimeout(
-      file.arrayBuffer(),
-      timeoutMs,
-      'Reading file buffer',
-    );
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    const ctx = new AudioCtx();
+  let requestedSampleRate = candidates[0] ?? DEFAULT_FALLBACK_SAMPLE_RATE;
+
+  const offlineAttempt = createOfflineContextForCandidates(candidates);
+  if (offlineAttempt) {
+    requestedSampleRate = offlineAttempt.sampleRate;
+    try {
+      // Transfer rawBuffer directly without cloning to avoid doubling peak RAM
+      audioBuffer = await withTimeout(
+        decodeBufferWithContext(offlineAttempt.context, rawBuffer),
+        timeoutMs,
+        'Audio decoding',
+      );
+    } catch (err) {
+      if (err instanceof DecodeTimeoutError) {
+        throw err;
+      }
+      // Fall through to AudioContext fallback only on non-timeout decode failure
+    }
+  }
+
+  if (!audioBuffer) {
+    // Only re-read from File if OfflineAudioContext actually detached rawBuffer
+    const fallbackBuffer =
+      rawBuffer.byteLength > 0
+        ? rawBuffer
+        : await withTimeout(
+            file.arrayBuffer(),
+            timeoutMs,
+            'Reading file buffer',
+          );
+
+    const { context: ctx, sampleRate: fallbackSr } =
+      createFallbackAudioContext(candidates);
+    requestedSampleRate = fallbackSr;
     try {
       audioBuffer = await withTimeout(
-        ctx.decodeAudioData(fallbackBuffer),
+        decodeBufferWithContext(ctx, fallbackBuffer),
         timeoutMs,
         'Audio decoding',
       );
@@ -236,7 +483,13 @@ export async function decodeAudioAndSelectSegments(
     }
   }
 
-  if (!audioBuffer || audioBuffer.length <= 0 || audioBuffer.numberOfChannels <= 0) {
+  if (
+    !audioBuffer ||
+    audioBuffer.length <= 0 ||
+    audioBuffer.numberOfChannels <= 0 ||
+    !Number.isFinite(audioBuffer.sampleRate) ||
+    audioBuffer.sampleRate <= 0
+  ) {
     throw new Error('Browser audio decoder returned an empty PCM buffer.');
   }
 
@@ -283,6 +536,7 @@ export async function decodeAudioAndSelectSegments(
       : decodedDuration;
   const updatedMetadata: HeaderMetadata = {
     ...metadata,
+    sampleRate: hasValidHeaderSr ? nativeHeaderSr : decodedSampleRate,
     channels: metadata.channels || decodedChannels,
     duration: exactDuration,
     bitrate:
@@ -291,9 +545,17 @@ export async function decodeAudioAndSelectSegments(
         : metadata.bitrate,
   };
 
+  const wasSampleRateClamped =
+    hasValidHeaderSr && Math.abs(requestedSampleRate - nativeHeaderSr) > 10;
+  const browserResampled =
+    hasValidHeaderSr && Math.abs(decodedSampleRate - nativeHeaderSr) > 10;
+
   return {
     ...selected,
+    requestedSampleRate,
     decodedSampleRate,
+    wasSampleRateClamped,
+    browserResampled,
     updatedMetadata,
   };
 }

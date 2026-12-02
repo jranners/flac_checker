@@ -49,16 +49,19 @@ export function BatchSidebar({ items, selectedId, onSelect }: BatchSidebarProps)
       onKeyDown={handleKeyDown}
       className="flex w-full shrink-0 flex-col overflow-hidden rounded-xl border border-black/[0.08] bg-white lg:sticky lg:top-14 lg:max-h-[calc(100vh-4.5rem)] lg:w-[268px] dark:border-white/[0.08] dark:bg-[#111113]"
     >
-      {/* Global aggregate queue progress bar */}
+      {/* Global segmented aggregate queue progress indicator */}
       <div
         className="border-b border-black/[0.07] px-3 py-2.5 dark:border-white/[0.07]"
         data-testid="batch-global-progress"
+        data-finished={progress.completed}
+        data-active={progress.active}
+        data-pending={progress.pending}
       >
         <div className="mb-1.5 flex items-center justify-between gap-2">
           <span className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-zinc-500">
             Queue
           </span>
-          <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+          <span className="font-mono text-[11px] text-zinc-600 dark:text-zinc-400 tabular-nums">
             {progress.completed}/{progress.total} · {progress.percent}%
           </span>
         </div>
@@ -69,16 +72,45 @@ export function BatchSidebar({ items, selectedId, onSelect }: BatchSidebarProps)
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={progress.percent}
-          className="h-[3px] w-full overflow-hidden rounded-full bg-black/[0.07] dark:bg-white/[0.08]"
+          aria-valuetext={`${progress.completed} finished, ${progress.active} active, ${progress.pending} pending out of ${progress.total}`}
+          className="flex h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/90 dark:bg-zinc-800"
         >
-          <div
-            className={`h-full rounded-full transition-[width,background-color] duration-300 ease-out ${
-              progress.isComplete
-                ? 'bg-emerald-500'
-                : 'bg-zinc-900 dark:bg-zinc-100'
+          {progress.finishedPercent > 0 && (
+            <div
+              data-testid="progress-segment-finished"
+              className="h-full bg-emerald-500 transition-[width] duration-300 ease-out"
+              style={{ width: `${progress.finishedPercent}%` }}
+            />
+          )}
+          {progress.activePercent > 0 && (
+            <div
+              data-testid="progress-segment-active"
+              className="h-full animate-pulse bg-blue-500 transition-[width] duration-300 ease-out"
+              style={{ width: `${progress.activePercent}%` }}
+            />
+          )}
+        </div>
+
+        <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-zinc-500 tabular-nums">
+          <span className="inline-flex items-center gap-1">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+            <span>{progress.completed} done</span>
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 ${
+              progress.active > 0 ? 'text-blue-600 dark:text-blue-400' : ''
             }`}
-            style={{ width: `${progress.percent}%` }}
-          />
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-blue-500" aria-hidden="true" />
+            <span>{progress.active} active</span>
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-zinc-300 dark:bg-zinc-600"
+              aria-hidden="true"
+            />
+            <span>{progress.pending} pending</span>
+          </span>
         </div>
       </div>
 
@@ -90,12 +122,10 @@ export function BatchSidebar({ items, selectedId, onSelect }: BatchSidebarProps)
       >
         {items.map((item) => {
           const isSelected = item.id === selectedId;
-          const isActive =
-            item.state === 'queued' ||
-            item.state === 'validating' ||
-            item.state === 'analyzing';
+          const isProcessing =
+            item.state === 'validating' || item.state === 'analyzing';
 
-          let dotClass = 'bg-zinc-400';
+          let dotClass = 'bg-zinc-300 dark:bg-zinc-600';
           if (item.state === 'done' && item.result) {
             dotClass = VERDICT_META[item.result.verdict].dotClass;
           } else if (item.state === 'rejected' || item.state === 'error') {
@@ -116,9 +146,9 @@ export function BatchSidebar({ items, selectedId, onSelect }: BatchSidebarProps)
               }`}
             >
               <span className="mt-[5px] flex h-2 w-2 shrink-0 items-center justify-center">
-                {isActive ? (
+                {isProcessing ? (
                   <Loader2
-                    className="h-3 w-3 animate-spin text-zinc-400"
+                    className="h-3 w-3 animate-spin text-blue-500"
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
